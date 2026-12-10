@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Lightpipe E2E sim</title>
+<script src="vendor/qrcode.js"></script>
+<script src="vendor/zxing-wasm/dist/iife/reader/index.js"></script>
+<script src="js/common.js"></script>
+<script src="js/send.js"></script>
+<script src="js/receive.js"></script>
+</head>
+<body style="background:#111;color:#ddd;font-family:monospace">
+<pre id="out">running…</pre>
+<canvas id="stage" style="display:none"></canvas>
+<script>
+qrcode.stringToBytes = (b) => b;
+const out = [];
+function log(s) { out.push(s); document.getElementById('out').textContent = out.join('\n'); }
+
+ZXingWASM.setZXingModuleOverrides({
+  locateFile: (path, prefix) => path.endsWith('.wasm') ? 'vendor/zxing-wasm/dist/reader/' + path : prefix + path,
+});
+
+async function e2e() {
+  // 1. build a payload like the sender does (fake "file", 30 KB random)
+  const body = new Uint8Array(30000);
+  crypto.getRandomValues(body);
+  const sha = await LP.sha256(body);
+  const header = LP.buildHeader('e2e.bin', body.length, sha, false);
+  const payload = new Uint8Array(header.length + body.length);
+  payload.set(header); payload.set(body, header.length);
+  const K = LP.blocksFor(payload.length);
+  log(`payload ${payload.length} B, K=${K}`);
+
+  // 2. render frames exactly like the sender (drawQR + compose via Sender internals
+  //    is not exported, so replicate the drawing here)
+  const stage = document.getElementById('stage');
+  const offA = document.createElement('canvas');
+  const offB = document.createElement('canvas');
+  const CH_A = '#00ff00', CH_B = '#ff00ff';
+
+  function qrBytes(bytes) {
+    const qr = qrcode(0, 'L');
+    qr.addData(bytes, 'Byte');
+    qr.make();
+    return qr;
+  }
+  function drawQR(canvas, qr, scale, margin, color) {
+    const n = qr.getModuleCount();
+    const size = (n + margin * 2) * scale;
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = color; ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#000';
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++)
+      if (qr.isDark(y, x)) ctx.fillRect((x + margin) * scale, (y + margin) * scale, scale, scale);
+  }
+  function compose(canvas, a, b) {
+    const ctx = canvas.getContext('2d');
+    const w = a.width, h = a.height;
+    canvas.width = w; canvas.height = h;
+    const strip = Math.max(4, Math.round(h * 0.012));
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, strip);
+    ctx.fillStyle = CH_A; ctx.fillRect(0, h - strip, w, strip);
+    ctx.fillStyle = CH_B; ctx.fillRect(0, h - strip * 2, w, strip);
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, strip * 3, w, h - strip * 6);
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.drawImage(a, 0, 0);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(b, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  // 3. receiver-side: separate + decode with zxing-wasm directly (no camera)
+  function separate(imageData, refs, nChannels) {
+    const { data, width, height } = imageData;
+    const outs = Array.from({ length: nChannels }, () => new ImageData(width, height));
+    for (let p = 0; p < data.length; p += 4) {
+      const o = [data[p] - refs.black[0], data[p+1] - refs.black[1], data[p+2] - refs.black[2]];
+      const m = refs.channels.map(c => [c[0]-refs.black[0], c[1]-refs.black[1], c[2]-refs.black[2]]);
+      // least squares for 2 channels
+      const G = [[0,0],[0,0]], rhs = [0,0];
+      for (let i = 0; i < 2; i++) {
+        rhs[i] = m[i][0]*o[0] + m[i][1]*o[1] + m[i][2]*o[2];
+        for (let j = 0; j < 2; j++)
+          G[i][j] = m[i][0]*m[j][0] + m[i][1]*m[j][1] + m[i][2]*m[j][2];
+      }
+      const det = G[0][0]*G[1][1] - G[0][1]*G[1][0];
+      const w0 = (rhs[0]*G[1][1] - rhs[1]*G[0][1]) / det;
+      const w1 = (rhs[1]*G[0][0] - rhs[0]*G[1][0]) / det;
+      const ws = [w0, w1];
+      for (let c = 0; c < 2; c++) {
+        const v = Math.max(0, Math.min(255, Math.round(255 * ws[c])));
+        const q = c * 4 + p;
+        outs[c].data[q] = v; outs[c].data[q+1] = v; outs[c].data[q+2] = v;
+        outs[c].data[q+3] = 255;
+      }
+    }
+    return outs;
+  }
+
+  await ZXingWASM.prepareZXingModule();
+  const blocks = new Map();
+  let payloadLen = null;
+  const stride = 7; // skip frames = simulate loss
+  let frameNo = 0;
+  const maxFrames = K * 2 + 50;
+
+  for (let idx = 0; idx < maxFrames && blocks.size < K + 6; idx++) {
+    frameNo++;
+    if (frameNo % stride === 0) continue; // simulated dropped frame
+    const i1 = idx * 2, i2 = idx * 2 + 1;
+    const codes = [i1, i2].map(i => {
+      const block = LP.makeBlock(payload, K, i);
+      const buf = new Uint8Array(16 + block.length);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, i, true);
+      dv.setUint32(4, K, true);
+      dv.setBigUint64(8, BigInt(payload.length), true);
+      buf.set(block, 16);
+      return buf;
+    });
+    drawQR(offA, qrBytes(codes[0]), 4, 4, CH_A);
+    drawQR(offB, qrBytes(codes[1]), 4, 4, CH_B);
+    compose(stage, offA, offB);
+    const ctx = stage.getContext('2d', { willReadFrequently: true });
+    const img = ctx.getImageData(0, 0, stage.width, stage.height);
+    const strip = Math.max(4, Math.round(stage.height * 0.012));
+    const refs = {
+      black: [0, 0, 0],
+      channels: [[0, 255, 0], [255, 0, 255]],
+    };
+    const planes = separate(img, refs, 2);
+    // DIAGNOSTIC (first frame only)
+    if (frameNo === 1) {
+      const pd = planes[0].data;
+      let uniq = new Set();
+      for (let p = 0; p < pd.length; p += 4) uniq.add(pd[p]);
+      log(`diag: plane A unique values: ${uniq.size}, sample: ${[...uniq].slice(0, 8).join(',')}`);
+    }
+    for (const plane of planes) {
+      const results = await ZXingWASM.readBarcodesFromImageData(plane, { formats: ['QRCode'] });
+      if (results.length) {
+        const bytes = new Uint8Array(results[0].bytes);
+        if (bytes.length > 16) {
+          const dv = new DataView(bytes.buffer, bytes.byteOffset);
+          const bidx = dv.getUint32(0, true);
+          payloadLen = Number(dv.getBigUint64(8, true));
+          if (!blocks.has(bidx)) blocks.set(bidx, bytes.slice(16));
+        }
+      }
+    }
+  }
+
+  log(`frames: ${frameNo}, blocks: ${blocks.size}/${K}`);
+  const result = await Receiver.finalize(blocks, payloadLen, log);
+  if (result) {
+    const ok = result.bytes.every((b, i) => b === body[i]);
+    log(`E2E: file "${result.name}" ${result.bytes.length} B, content match: ${ok}`);
+    log('VERDICT: ' + (ok ? 'PASS ✓' : 'FAIL'));
+  } else {
+    log('E2E: finalize failed');
+    log('VERDICT: FAIL');
+  }
+}
+e2e();
+</script>
+</body>
+</html>

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lightpipe — send</title>
+<link rel="stylesheet" href="style.css">
+<script src="vendor/qrcode.js"></script>
+<script src="js/common.js"></script>
+<script src="js/send.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <h1><span class="dot"></span> Lightpipe · Send</h1>
+  <span class="spacer"></span>
+  <span class="badge" id="txBadge"><span class="led"></span> <span id="txState">idle</span></span>
+  <a href="index.html">← home</a>
+</header>
+<main>
+  <section class="panel">
+    <h2><span class="step">1</span> Choose what to send</h2>
+    <div class="row">
+      <input type="file" id="fileInput">
+    </div>
+    <div class="row">
+      <label>…or paste text:</label>
+    </div>
+    <textarea id="textInput" placeholder="Paste text to send (optional)"></textarea>
+  </section>
+
+  <section class="panel">
+    <h2><span class="step">2</span> Transmission settings</h2>
+    <div class="row">
+      <label>Mode:</label>
+      <label><input type="radio" name="mode" value="gm" checked> Green + Magenta (2 codes/frame)</label>
+      <label><input type="radio" name="mode" value="rgb"> RGB (3 codes/frame)</label>
+    </div>
+    <div class="row">
+      <label>FPS: <b id="fpsVal">10</b></label>
+      <input type="range" id="fps" min="2" max="20" value="10">
+    </div>
+    <div class="row">
+      <button id="startBtn">⚡ Start sending</button>
+      <button id="stopBtn" class="secondary" disabled>■ Stop</button>
+    </div>
+    <div class="bar"><div id="bar"></div></div>
+    <div class="stats">
+      <span>blocks: <b id="stBlocks">0</b></span>
+      <span>frames: <b id="stFrames">0</b></span>
+      <span>passes: <b id="stPasses">0</b></span>
+      <span>est. size: <b id="stSize">—</b></span>
+      <span>rate: <b id="stRate">0</b> fps</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2><span class="step">3</span> Hold the phone camera up to this</h2>
+    <div id="canvasWrap"><canvas id="stage" width="640" height="640"></canvas></div>
+    <div id="log"></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+const log = (msg, cls) => {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = msg;
+  logEl.appendChild(div);
+  while (logEl.childElementCount > 60) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+log('ready · dim room lights, hold phone 20–30 cm away', 'ok');
+
+// FPS slider fill
+const fpsInput = $('fps');
+function syncFpsFill() {
+  const pct = (fpsInput.value - fpsInput.min) / (fpsInput.max - fpsInput.min) * 100;
+  fpsInput.style.setProperty('--fill', pct + '%');
+}
+fpsInput.addEventListener('input', () => { $('fpsVal').textContent = fpsInput.value; syncFpsFill(); });
+syncFpsFill();
+
+// ripple on all buttons
+document.addEventListener('pointerdown', e => {
+  const btn = e.target.closest('button');
+  if (!btn || btn.disabled) return;
+  const r = btn.getBoundingClientRect();
+  const ripple = document.createElement('span');
+  ripple.className = 'ripple';
+  const d = Math.max(r.width, r.height);
+  ripple.style.width = ripple.style.height = d + 'px';
+  ripple.style.left = (e.clientX - r.left - d / 2) + 'px';
+  ripple.style.top = (e.clientY - r.top - d / 2) + 'px';
+  btn.appendChild(ripple);
+  setTimeout(() => ripple.remove(), 600);
+});
+
+let fileInfo = null;
+$('fileInput').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  fileInfo = { name: f.name, bytes: new Uint8Array(buf) };
+  const mb = (fileInfo.bytes.length / 1048576).toFixed(2);
+  const blocks = LP.blocksFor(fileInfo.bytes.length + 48);
+  log(`file: ${f.name} — ${mb} MB ≈ ${blocks} blocks`, 'ok');
+  $('stSize').textContent = `${mb} MB`;
+  $('stBlocks').textContent = blocks;
+});
+
+let stopFlag = false;
+let rateTimer = null;
+let lastFrames = 0;
+
+function setLive(on) {
+  $('canvasWrap').classList.toggle('live', on);
+  $('txBadge').classList.toggle('on', on);
+  $('txState').textContent = on ? 'transmitting' : 'idle';
+}
+
+$('startBtn').addEventListener('click', async () => {
+  if (!fileInfo && !$('textInput').value.trim()) { log('pick a file or paste text first', 'err'); return; }
+  if (fileInfo && $('textInput').value.trim()) { log('use file OR text, not both', 'err'); return; }
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  const fps = +fpsInput.value;
+  stopFlag = false;
+  $('startBtn').disabled = true;
+  $('stopBtn').disabled = false;
+  setLive(true);
+  log(`transmitting at ${fps} fps · mode ${mode.toUpperCase()}`);
+
+  // live fps readout, throttled to 1Hz
+  clearInterval(rateTimer);
+  rateTimer = setInterval(() => {
+    const el = $('stFrames');
+    const frames = parseInt(el.textContent, 10) || 0;
+    $('stRate').textContent = (frames - lastFrames);
+    lastFrames = frames;
+    el.classList.add('hot');
+    setTimeout(() => el.classList.remove('hot'), 400);
+  }, 1000);
+
+  const t0 = performance.now();
+  const res = await Sender.run({
+    file: fileInfo,
+    text: $('textInput').value.trim() || null,
+    canvas: $('stage'),
+    fps, mode,
+    onProgress: (frames, K, cycles) => {
+      $('stFrames').textContent = frames;
+      $('stBlocks').textContent = K;
+      $('stPasses').textContent = cycles;
+      $('bar').style.width = Math.min(100, (frames / K) * 100) + '%';
+    },
+    shouldStop: () => stopFlag,
+  });
+  clearInterval(rateTimer);
+  setLive(false);
+  $('startBtn').disabled = false;
+  $('stopBtn').disabled = true;
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  $('bar').style.width = '0%';
+  log(`full pass done in ${secs}s (${res.K} blocks) · keep looping until the phone verifies!`, 'ok');
+});
+$('stopBtn').addEventListener('click', () => { stopFlag = true; });
+</script>
+</body>
+</html>

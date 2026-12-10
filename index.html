@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lightpipe — move big files through light</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="landing">
+  <div class="badge" id="statusBadge"><span class="led"></span> OFFLINE READY · NO NETWORK</div>
+
+  <h1>Lightpipe</h1>
+  <p class="tagline">Move files from screen to phone using nothing but light.
+     No network, no cable, no pairing — just a flashing screen and a camera.</p>
+  <p class="tagline">Dense color-multiplexed QR batches, fountain coding and parallel
+     Web-Worker decoding push past QR-at-a-time transfer. SHA-256 verified end to end.</p>
+
+  <div class="cards">
+    <a class="card" href="send.html">
+      <h2><span class="glyph">⇪</span> Send from this computer</h2>
+      <p>Pick a file, hold your phone camera up to the screen, and let it flash.</p>
+      <span class="go">Open sender <span class="arrow">→</span></span>
+    </a>
+    <a class="card" href="receive.html">
+      <h2><span class="glyph">⇩</span> Receive on a phone</h2>
+      <p>Open this page on the phone, point the camera at the screen, and save.</p>
+      <span class="go">Open receiver <span class="arrow">→</span></span>
+    </a>
+  </div>
+
+  <p class="fine">Everything runs offline in the browser. The file never touches a network.
+     Integrity is verified with SHA-256 before saving.</p>
+</main>
+</body>
+</html>

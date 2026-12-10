@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lightpipe — receive</title>
+<link rel="stylesheet" href="style.css">
+<script src="vendor/zxing-wasm/dist/iife/reader/index.js"></script>
+<script src="js/common.js"></script>
+<script src="js/receive.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <h1><span class="dot"></span> Lightpipe · Receive</h1>
+  <span class="spacer"></span>
+  <span class="badge" id="rxBadge"><span class="led"></span> <span id="rxState">idle</span></span>
+  <a href="index.html">← home</a>
+</header>
+<main>
+  <section class="panel">
+    <h2><span class="step">◉</span> Camera</h2>
+    <div class="row">
+      <button id="startBtn">◉ Start camera</button>
+      <button id="decodeBtn" class="secondary" disabled>Try to assemble now</button>
+    </div>
+    <video id="video" playsinline muted></video>
+    <div class="scanframe" id="scanframe">
+      <canvas id="camPreview" width="320" height="240"></canvas>
+    </div>
+    <div class="bar"><div id="bar"></div></div>
+    <div class="stats">
+      <span>frames: <b id="stFrames">0</b></span>
+      <span>blocks: <b id="stBlocks">0</b> / <b id="stTotal">?</b></span>
+      <span>decoded: <b id="stRate">0</b> codes/s</span>
+    </div>
+  </section>
+
+  <section class="panel" id="resultPanel">
+    <h2><span class="step">✓</span> Result</h2>
+    <a id="saveLink" download>Save file</a>
+    <textarea id="textContent" style="display:none" readonly></textarea>
+    <div id="log"></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+const log = (msg, cls) => {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = msg;
+  logEl.appendChild(div);
+  while (logEl.childElementCount > 60) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+
+const previewCtx = $('camPreview').getContext('2d');
+let stream = null;
+let stopFlag = false;
+let payloadLen = null;
+let lastCount = 0;
+
+function setLive(on) {
+  $('scanframe').classList.toggle('live', on);
+  $('rxBadge').classList.toggle('on', on);
+  $('rxState').textContent = on ? 'listening' : 'idle';
+}
+
+$('startBtn').addEventListener('click', async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+  } catch (e) { log('camera error: ' + e.message, 'err'); return; }
+  const video = $('video');
+  video.srcObject = stream;
+  await video.play();
+  log('camera started · point at the flashing screen', 'ok');
+  setLive(true);
+  $('startBtn').disabled = true;
+  $('decodeBtn').disabled = false;
+
+  // 1Hz decode-rate readout (throttled, no per-frame DOM work)
+  const t0 = performance.now();
+  const rateTimer = setInterval(() => {
+    const el = $('stBlocks');
+    const count = parseInt(el.textContent, 10) || 0;
+    const secs = (performance.now() - t0) / 1000;
+    $('stRate').textContent = (count / Math.max(secs, 1)).toFixed(1);
+    if (count > lastCount) {
+      el.classList.add('hot');
+      setTimeout(() => el.classList.remove('hot'), 400);
+      lastCount = count;
+    }
+  }, 1000);
+
+  const res = await Receiver.run({
+    video,
+    mode: 'gm',
+    log,
+    onBlock: (idx, count, K, plen) => {
+      $('stBlocks').textContent = count;
+      $('stTotal').textContent = K || '?';
+      $('bar').style.width = K ? Math.min(100, count / K * 100) + '%' : '0%';
+      if (plen) payloadLen = plen;
+      if (payloadLen && count >= LP.blocksFor(payloadLen) && !attempting) attempt();
+    },
+    onProgress: (frames, count) => {
+      $('stFrames').textContent = frames;
+      // preview at reduced rate: every 3rd frame, keeps UI responsive
+      if (frames % 3 === 0) previewCtx.drawImage(video, 0, 0, 320, 240);
+    },
+    shouldStop: () => stopFlag,
+  });
+  clearInterval(rateTimer);
+  log(`capture stopped: ${res.frames} frames, ${res.blocks.size} unique blocks`, 'ok');
+});
+
+let attempting = false;
+async function attempt() {
+  if (attempting || !payloadLen) return;
+  attempting = true;
+  const result = await Receiver.finalize(Receiver.currentBlocks(), payloadLen, log);
+  attempting = false;
+  if (!result) return;
+  log(`✓ verified: ${result.name} (${result.bytes.length} bytes)`, 'ok');
+  $('resultPanel').classList.add('success-flash');
+  setLive(false);
+  stopFlag = true;
+  const url = URL.createObjectURL(new Blob([result.bytes]));
+  const a = $('saveLink');
+  a.href = url;
+  a.download = result.name;
+  a.style.display = 'inline-block';
+  a.textContent = `⇩ Save ${result.name}`;
+  if (result.name === 'text.txt') {
+    const ta = $('textContent');
+    ta.style.display = 'block';
+    ta.value = new TextDecoder().decode(result.bytes);
+  }
+}
+$('decodeBtn').addEventListener('click', () => {
+  if (!payloadLen) { log('waiting for at least one decoded block to learn the payload size…', 'err'); return; }
+  attempt();
+});
+</script>
+</body>
+</html>
